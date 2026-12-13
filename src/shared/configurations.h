@@ -719,6 +719,23 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  * of band count or section width. Without this, narrowing the synthesis
  * sections (higher Q) silently halved the depth. */
 #define LIVE_PEAK_REF_CUT_DB (6.0F)
+/* ---- Automatic pitch comb (inter-harmonic residual cleanup) ----
+ * A causal multi-tap comb at the detected pitch period. Its taps sit at
+ * whole periods, so harmonics pass at unity while the valleys between
+ * them are attenuated (RNNoise/PercepNet pitch filter). Purely from
+ * past samples: no added latency. Confidence-gated so noise-only and
+ * unvoiced material bypass it exactly. */
+#define LIVE_PITCH_MIN_HZ (40.0F)
+#define LIVE_PITCH_MAX_HZ (500.0F)
+#define LIVE_PITCH_LP_HZ (800.0F)      // pre-decimation low-pass
+#define LIVE_PITCH_DECIM_HZ (6000.0F)  // target decimated rate
+#define LIVE_PITCH_WINDOW_SEC (0.060F) // pitch analysis window
+#define LIVE_PITCH_HOP_SEC (0.010F)    // pitch update interval
+#define LIVE_PITCH_CONF_MIN (0.35F)    // below: comb fully bypassed
+#define LIVE_PITCH_CONF_FULL (0.60F)   // at/above: comb at full strength
+#define LIVE_COMB_PERIODS (5U)         // past periods each side (2*5+1 taps)
+#define LIVE_COMB_SMOOTH (0.35F)       // per-hop one-pole for strength and lag
+#define LIVE_PITCH_BUF_MAX (1024U)     // decimated analysis ring capacity
 /* Direct (1.0) notch Q... analysis slot geometry on synthesis.
  * NOTE: |H(w0)| = A^2 for this RBJ section (the cookbook's A is the
  * amplitude square root), so a section's real depth is 2 * peak_exp *

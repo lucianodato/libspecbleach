@@ -41,7 +41,8 @@ typedef enum SpecbleachLiveEstimationMethod {
 
 /**
  * Opaque handle to a single-channel zero-latency time-domain denoiser
- * (64-band Bark-spaced multiband gate).
+ * (64-band Bark-spaced multiband gate with an automatic causal pitch
+ * comb for the residual between harmonics).
  */
 typedef struct specbleach_live_denoiser specbleach_live_denoiser;
 

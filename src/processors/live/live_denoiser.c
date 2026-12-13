@@ -107,6 +107,9 @@ struct specbleach_live_denoiser { // NOLINT(readability-identifier-naming)
   /* Delta monitoring: when true, process outputs removed noise. */
   atomic_bool delta_monitoring;
 
+  /* Test/diagnostic switch for the pitch comb (default on). */
+  atomic_bool comb_enabled;
+
   /* Signal-path synthesis: the DRY input runs through a SERIAL
    * cascade of dynamic peaking sections (Bertom-style, no
    * split-and-sum bank). Section k peaking-filters at band k's center
@@ -154,6 +157,49 @@ struct specbleach_live_denoiser { // NOLINT(readability-identifier-naming)
    * the bank tiles Bark uniformly, so consecutive bands form equal
    * Bark groups. Calloc-zeroed; filled at design time. */
   uint8_t group[LIVE_NUM_BANDS];
+
+  /* Automatic pitch comb (post-synthesis): a causal multi-tap comb at
+   * the detected pitch period passes harmonics at unity and attenuates
+   * the valleys between them. Buffers are sized at initialize from the
+   * sample rate; nothing here allocates in process. */
+  float* comb_buf;
+  uint32_t comb_size;
+  uint32_t comb_pos;
+  float comb_w[2U * LIVE_COMB_PERIODS + 1U];
+  float pitch_lp_b0;
+  float pitch_lp_b1;
+  float pitch_lp_b2;
+  float pitch_lp_a1;
+  float pitch_lp_a2;
+  float pitch_lp_x1;
+  float pitch_lp_x2;
+  float pitch_lp_y1;
+  float pitch_lp_y2;
+  uint32_t pitch_decim;
+  uint32_t pitch_decim_count;
+  uint32_t pitch_hop_samples; /* decimated */
+  uint32_t pitch_hop_count;
+  uint32_t pitch_win;
+  uint32_t pitch_fill;
+  float pitch_ring[LIVE_PITCH_BUF_MAX];
+  float pitch_raw_ring[LIVE_PITCH_BUF_MAX];
+  uint32_t pitch_ring_pos;
+  /* Full-rate low-passed history + scratch for the fine lag search. */
+  float* pitch_lp_buf;
+  float* pitch_lp_scratch;
+  uint32_t pitch_lp_size;
+  uint32_t pitch_lp_win;
+  uint32_t pitch_lp_pos;
+  uint32_t pitch_lp_fill;
+  float pitch_scratch[LIVE_PITCH_BUF_MAX];
+  float pitch_conf[LIVE_PITCH_BUF_MAX / 4U];
+  uint32_t pitch_lag_min;
+  uint32_t pitch_lag_max;
+  float pitch_lag;         /* smoothed, in output samples */
+  float pitch_strength;    /* smoothed 0..1 */
+  uint32_t pitch_hold;     /* samples left before the comb may re-engage */
+  float pitch_pending_lag; /* new lag waiting for the fade-out */
+  uint32_t pitch_pending;
 };
 
 static float live_bark(float freq_hz) {
@@ -211,6 +257,281 @@ static float live_time_to_coeff(float seconds, float sample_rate) {
 
 static void live_design_bank(specbleach_live_denoiser* self);
 static void live_flatten_synthesis(specbleach_live_denoiser* self);
+
+/* Linear-interpolated read of the comb delay line. pos is the index of
+ * the current (not yet written) sample, so pos - delay reads past audio. */
+static float live_comb_read(const float* buf, uint32_t size, uint32_t pos,
+                            float delay) {
+  float rp = (float)pos - delay;
+  if (rp < 0.0F) {
+    rp += (float)size;
+  } else if (rp >= (float)size) {
+    rp -= (float)size;
+  }
+  const uint32_t i0 = (uint32_t)rp;
+  const uint32_t i1 = i0 + 1U < size ? i0 + 1U : 0U;
+  const float fr = rp - (float)i0;
+  return buf[i0] + fr * (buf[i1] - buf[i0]);
+}
+
+/* Decimated autocorrelation pitch estimate with a confidence measure.
+ * Runs once per hop (10 ms) on the low-passed gate output. Sets the
+ * smoothed comb lag and strength; noise-only/unvoiced frames decay the
+ * strength to zero and bypass the comb exactly. */
+static void live_pitch_analyze(specbleach_live_denoiser* self) {
+  const uint32_t win = self->pitch_win;
+  if (self->pitch_fill < win) {
+    return;
+  }
+  const uint32_t min_lag = self->pitch_lag_min;
+  const uint32_t max_lag = self->pitch_lag_max;
+  const uint32_t start =
+      (self->pitch_ring_pos + LIVE_PITCH_BUF_MAX - win) % LIVE_PITCH_BUF_MAX;
+  float* x = self->pitch_scratch;
+  float mean = 0.0F;
+  float raw_energy = 0.0F;
+  for (uint32_t i = 0U; i < win; i++) {
+    x[i] = self->pitch_ring[(start + i) % LIVE_PITCH_BUF_MAX];
+    const float raw = self->pitch_raw_ring[(start + i) % LIVE_PITCH_BUF_MAX];
+    mean += x[i];
+    raw_energy += raw * raw;
+  }
+  mean /= (float)win;
+  float energy = 0.0F;
+  for (uint32_t i = 0U; i < win; i++) {
+    x[i] -= mean;
+    energy += x[i] * x[i];
+  }
+
+  float target_strength = 0.0F;
+  float target_lag = self->pitch_lag;
+  /* The tracker sees the <800 Hz low-pass. Require that band to carry a
+   * meaningful share of the signal: a bright tone leaks only a few
+   * percent through the low-pass and would otherwise pick a spurious
+   * "pitch" and be combed. */
+  if (energy > 1e-12F && energy > 0.10F * raw_energy) {
+    float best = 0.0F;
+    uint32_t best_lag = min_lag;
+    for (uint32_t lag = min_lag; lag <= max_lag; lag++) {
+      float sum = 0.0F;
+      float ea = 0.0F;
+      float eb = 0.0F;
+      const uint32_t n = win - lag;
+      for (uint32_t i = 0U; i < n; i++) {
+        sum += x[i] * x[i + lag];
+        ea += x[i] * x[i];
+        eb += x[i + lag] * x[i + lag];
+      }
+      /* Normalized cross-correlation over the overlap: a full-period
+       * lag must score ~1 regardless of how much it shortens the
+       * window, otherwise short lags win on the energy ratio. */
+      const float den = sqrtf(ea * eb) + 1e-12F;
+      const float conf = sum / den;
+      self->pitch_conf[lag] = conf;
+      if (conf > best) {
+        best = conf;
+        best_lag = lag;
+      }
+    }
+
+    if (best > LIVE_PITCH_CONF_MIN) {
+      uint32_t chosen = best_lag;
+      /* Prefer the shortest lag that is as periodic as the global peak:
+       * a harmonic stack is periodic at every integer subharmonic, but
+       * only the fundamental's period puts the comb notches in the
+       * inter-harmonic valleys. 0.95 avoids octave-down picks while
+       * tolerating the finite-window ripple around the true peak. */
+      for (uint32_t lag = min_lag + 1U; lag < max_lag; lag++) {
+        if (self->pitch_conf[lag] >= self->pitch_conf[lag - 1U] &&
+            self->pitch_conf[lag] >= self->pitch_conf[lag + 1U] &&
+            self->pitch_conf[lag] >= 0.95F * best) {
+          chosen = lag;
+          break;
+        }
+      }
+      target_strength = (best - LIVE_PITCH_CONF_MIN) /
+                        (LIVE_PITCH_CONF_FULL - LIVE_PITCH_CONF_MIN);
+      if (target_strength > 1.0F) {
+        target_strength = 1.0F;
+      }
+      target_lag = (float)chosen * (float)self->pitch_decim;
+
+      /* Refine the coarse (decimated) lag at full rate: integer lags at
+       * the 6 kHz tracker rate are several percent off at high pitches,
+       * which detunes the comb taps. */
+      if (self->pitch_lp_fill >= self->pitch_lp_win) {
+        const uint32_t center = chosen * self->pitch_decim;
+        const uint32_t span = 4U * self->pitch_decim;
+        uint32_t lo = center > span ? center - span : 2U;
+        uint32_t hi = center + span;
+        const uint32_t max_out = self->sample_rate / 40U;
+        if (hi > max_out) {
+          hi = max_out;
+        }
+        if (hi > self->pitch_lp_win / 2U) {
+          hi = self->pitch_lp_win / 2U;
+        }
+        if (hi <= lo) {
+          hi = lo + 1U;
+        }
+        const uint32_t lp_start =
+            (self->pitch_lp_pos + self->pitch_lp_size - self->pitch_lp_win) %
+            self->pitch_lp_size;
+        float* full = self->pitch_lp_scratch;
+        float fmean = 0.0F;
+        for (uint32_t i = 0U; i < self->pitch_lp_win; i++) {
+          full[i] = self->pitch_lp_buf[(lp_start + i) % self->pitch_lp_size];
+          fmean += full[i];
+        }
+        fmean /= (float)self->pitch_lp_win;
+        float fe = 0.0F;
+        for (uint32_t i = 0U; i < self->pitch_lp_win; i++) {
+          full[i] -= fmean;
+          fe += full[i] * full[i];
+        }
+        if (fe > 1e-12F) {
+          float fbest = 0.0F;
+          uint32_t fbest_lag = center;
+          uint32_t fi = 0U;
+          for (uint32_t lag = lo; lag <= hi; lag++) {
+            float sum = 0.0F;
+            float ea = 0.0F;
+            float eb = 0.0F;
+            const uint32_t n = self->pitch_lp_win - lag;
+            for (uint32_t i = 0U; i < n; i++) {
+              sum += full[i] * full[i + lag];
+              ea += full[i] * full[i];
+              eb += full[i + lag] * full[i + lag];
+            }
+            const float conf = sum / (sqrtf(ea * eb) + 1e-12F);
+            self->pitch_conf[fi] = conf;
+            if (conf > fbest) {
+              fbest = conf;
+              fbest_lag = lag;
+            }
+            fi++;
+          }
+          float fine = (float)fbest_lag;
+          const uint32_t bi = fbest_lag - lo;
+          if (bi > 0U && bi + 1U < fi) {
+            const float c0 = self->pitch_conf[bi - 1U];
+            const float c1 = self->pitch_conf[bi];
+            const float c2 = self->pitch_conf[bi + 1U];
+            const float denom = c0 - 2.0F * c1 + c2;
+            if (fabsf(denom) > 1e-9F) {
+              float delta = 0.5F * (c0 - c2) / denom;
+              if (delta > 0.5F) {
+                delta = 0.5F;
+              } else if (delta < -0.5F) {
+                delta = -0.5F;
+              }
+              fine += delta;
+            }
+          }
+          target_lag = fine;
+        }
+      }
+    }
+  }
+  /* A large pitch change invalidates every tap. Fade the comb out
+   * first (no step), then jump the lag, hold until the delay line has
+   * refilled with the new note, and only then fade back in. */
+  int jump = 0;
+  if (target_strength > 0.0F &&
+      fabsf(target_lag - self->pitch_lag) > 0.15F * self->pitch_lag) {
+    jump = 1;
+  }
+  if (jump) {
+    self->pitch_pending_lag = target_lag;
+    self->pitch_pending = 1U;
+    target_strength = 0.0F;
+  }
+  if (self->pitch_pending != 0U) {
+    if (self->pitch_strength <= 0.02F) {
+      self->pitch_lag = self->pitch_pending_lag;
+      self->pitch_hold =
+          (uint32_t)((float)(2U * LIVE_COMB_PERIODS) * self->pitch_lag) + 1U;
+      self->pitch_pending = 0U;
+    }
+    target_strength = 0.0F;
+  } else if (target_strength > 0.0F) {
+    self->pitch_lag += LIVE_COMB_SMOOTH * (target_lag - self->pitch_lag);
+  }
+  if (self->pitch_hold > 0U) {
+    target_strength = 0.0F;
+  }
+  self->pitch_strength +=
+      LIVE_COMB_SMOOTH * (target_strength - self->pitch_strength);
+}
+
+/* Feed the pitch tracker: 2nd-order low-pass, decimate, hop counter. */
+static void live_pitch_track(specbleach_live_denoiser* self, float x) {
+  if (self->pitch_hold > 0U) {
+    self->pitch_hold--;
+  }
+  const float y = self->pitch_lp_b0 * x +
+                  self->pitch_lp_b1 * self->pitch_lp_x1 +
+                  self->pitch_lp_b2 * self->pitch_lp_x2 -
+                  self->pitch_lp_a1 * self->pitch_lp_y1 -
+                  self->pitch_lp_a2 * self->pitch_lp_y2;
+  self->pitch_lp_x2 = self->pitch_lp_x1;
+  self->pitch_lp_x1 = x;
+  self->pitch_lp_y2 = self->pitch_lp_y1;
+  self->pitch_lp_y1 = y;
+
+  if (self->pitch_lp_buf != NULL) {
+    self->pitch_lp_buf[self->pitch_lp_pos] = y;
+    self->pitch_lp_pos = (self->pitch_lp_pos + 1U) % self->pitch_lp_size;
+    if (self->pitch_lp_fill < self->pitch_lp_win) {
+      self->pitch_lp_fill++;
+    }
+  }
+
+  if (++self->pitch_decim_count < self->pitch_decim) {
+    return;
+  }
+  self->pitch_decim_count = 0U;
+  if (self->comb_size == 0U) {
+    return;
+  }
+  self->pitch_ring[self->pitch_ring_pos] = y;
+  self->pitch_raw_ring[self->pitch_ring_pos] = x;
+  self->pitch_ring_pos = (self->pitch_ring_pos + 1U) % LIVE_PITCH_BUF_MAX;
+  if (self->pitch_fill < self->pitch_win) {
+    self->pitch_fill++;
+  }
+  if (++self->pitch_hop_count >= self->pitch_hop_samples) {
+    self->pitch_hop_count = 0U;
+    live_pitch_analyze(self);
+  }
+}
+
+/* Apply the comb to the gate output and store that output in the delay
+ * line (never the comb output, which would feedback-color the tail). */
+static float live_comb_apply(specbleach_live_denoiser* self, float x) {
+  float y = x;
+  if (self->comb_buf != NULL && self->pitch_strength > 1e-4F &&
+      self->pitch_lag > 1.0F &&
+      atomic_load_explicit(&self->comb_enabled, memory_order_relaxed)) {
+    float acc = self->comb_w[0] * x;
+    for (uint32_t k = 1U; k <= 2U * LIVE_COMB_PERIODS; k++) {
+      const float delay = (float)k * self->pitch_lag;
+      if (delay < 1.0F || delay >= (float)self->comb_size - 2.0F) {
+        break;
+      }
+      acc += self->comb_w[k] * live_comb_read(self->comb_buf, self->comb_size,
+                                              self->comb_pos, delay);
+    }
+    y = x + self->pitch_strength * (acc - x);
+  }
+  if (self->comb_buf != NULL) {
+    self->comb_buf[self->comb_pos] = x;
+    if (++self->comb_pos >= self->comb_size) {
+      self->comb_pos = 0U;
+    }
+  }
+  return y;
+}
 
 static void live_design_bank(specbleach_live_denoiser* self) {
   const float sample_rate = (float)self->sample_rate;
@@ -527,8 +848,94 @@ specbleach_live_denoiser* specbleach_live_denoiser_initialize(
 
   live_design_bank(self);
   live_derive_control_coeffs(self);
+
+  /* Pitch comb: delay line, pitch tracker decimation and low-pass. */
+  self->comb_size = (uint32_t)((float)sample_rate / LIVE_PITCH_MIN_HZ *
+                               (float)(2U * LIVE_COMB_PERIODS)) +
+                    8U;
+  self->comb_buf = (float*)calloc(self->comb_size, sizeof(float));
+  if (self->comb_buf == NULL) {
+    free(self);
+    return NULL;
+  }
+  self->pitch_lp_win =
+      (uint32_t)(LIVE_PITCH_WINDOW_SEC * (float)sample_rate + 0.5F);
+  if (self->pitch_lp_win < 64U) {
+    self->pitch_lp_win = 64U;
+  }
+  self->pitch_lp_size = self->pitch_lp_win + 4U;
+  self->pitch_lp_buf = (float*)calloc(self->pitch_lp_size, sizeof(float));
+  self->pitch_lp_scratch = (float*)calloc(self->pitch_lp_size, sizeof(float));
+  if (self->pitch_lp_buf == NULL || self->pitch_lp_scratch == NULL) {
+    free(self->comb_buf);
+    free(self->pitch_lp_buf);
+    free(self->pitch_lp_scratch);
+    free(self);
+    return NULL;
+  }
+  {
+    const uint32_t n = 2U * LIVE_COMB_PERIODS + 1U;
+    float sum = 0.0F;
+    for (uint32_t i = 0U; i < n; i++) {
+      self->comb_w[i] =
+          0.5F - 0.5F * cosf(2.0F * SB_PI_F * (float)i / (float)(n - 1U));
+      sum += self->comb_w[i];
+    }
+    for (uint32_t i = 0U; i < n; i++) {
+      self->comb_w[i] /= sum;
+    }
+    self->pitch_decim =
+        (uint32_t)((float)sample_rate / LIVE_PITCH_DECIM_HZ + 0.5F);
+    if (self->pitch_decim < 1U) {
+      self->pitch_decim = 1U;
+    }
+    const float pitch_rate = (float)sample_rate / (float)self->pitch_decim;
+    self->pitch_win = (uint32_t)(LIVE_PITCH_WINDOW_SEC * pitch_rate + 0.5F);
+    if (self->pitch_win < 16U) {
+      self->pitch_win = 16U;
+    }
+    if (self->pitch_win > LIVE_PITCH_BUF_MAX - 1U) {
+      self->pitch_win = LIVE_PITCH_BUF_MAX - 1U;
+    }
+    self->pitch_hop_samples =
+        (uint32_t)(LIVE_PITCH_HOP_SEC * pitch_rate + 0.5F);
+    if (self->pitch_hop_samples < 1U) {
+      self->pitch_hop_samples = 1U;
+    }
+    self->pitch_lag_min = (uint32_t)(pitch_rate / LIVE_PITCH_MAX_HZ);
+    if (self->pitch_lag_min < 2U) {
+      self->pitch_lag_min = 2U;
+    }
+    self->pitch_lag_max = (uint32_t)(pitch_rate / LIVE_PITCH_MIN_HZ) + 1U;
+    if (self->pitch_lag_max > self->pitch_win / 2U) {
+      self->pitch_lag_max = self->pitch_win / 2U;
+    }
+    if (self->pitch_lag_max > LIVE_PITCH_BUF_MAX / 4U - 1U) {
+      self->pitch_lag_max = LIVE_PITCH_BUF_MAX / 4U - 1U;
+    }
+    if (self->pitch_lag_max <= self->pitch_lag_min) {
+      self->pitch_lag_max = self->pitch_lag_min + 1U;
+    }
+    self->pitch_lag = (float)sample_rate / 200.0F;
+
+    float fc = LIVE_PITCH_LP_HZ;
+    if (fc > 0.45F * (float)sample_rate) {
+      fc = 0.45F * (float)sample_rate;
+    }
+    const float w = 2.0F * SB_PI_F * fc / (float)sample_rate;
+    const float alpha = sinf(w) / (2.0F * 0.70710678F);
+    const float cw = cosf(w);
+    const float a0_inv = 1.0F / (1.0F + alpha);
+    self->pitch_lp_b0 = (1.0F - cw) * 0.5F * a0_inv;
+    self->pitch_lp_b1 = (1.0F - cw) * a0_inv;
+    self->pitch_lp_b2 = self->pitch_lp_b0;
+    self->pitch_lp_a1 = -2.0F * cw * a0_inv;
+    self->pitch_lp_a2 = (1.0F - alpha) * a0_inv;
+  }
+
   atomic_init(&self->reset_floor, false);
   atomic_init(&self->delta_monitoring, false);
+  atomic_init(&self->comb_enabled, true);
 
   /* Gates start open so the first samples pass through transparently;
    * they close only once a band envelope drops below its floor. */
@@ -539,6 +946,11 @@ specbleach_live_denoiser* specbleach_live_denoiser_initialize(
 }
 
 void specbleach_live_denoiser_free(specbleach_live_denoiser* instance) {
+  if (instance != NULL) {
+    free(instance->comb_buf);
+    free(instance->pitch_lp_buf);
+    free(instance->pitch_lp_scratch);
+  }
   free(instance);
 }
 
@@ -973,6 +1385,13 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
       instance->sy1[k] = out;
       sig = out;
     }
+    /* Automatic pitch comb: a causal multi-tap comb at the detected
+     * pitch period attenuates the inter-harmonic residual the band
+     * gates leave behind. Confidence-gated; exact bypass when the
+     * signal is not periodic. */
+    const float pre_comb = sig;
+    live_pitch_track(instance, pre_comb);
+    sig = live_comb_apply(instance, pre_comb);
     if (delta_monitoring) {
       /* Removed-noise view: dry minus processed. */
       output[n] = x - sig;
@@ -1030,6 +1449,15 @@ bool specbleach_live_denoiser_get_band_levels(
       threshold[k] = sqrtf(instance->noise[k]) * threshold_mult;
     }
   }
+  return true;
+}
+
+SPECBLEACH_API bool specbleach_live_denoiser_debug_set_comb(
+    specbleach_live_denoiser* instance, bool enabled) {
+  if (instance == NULL) {
+    return false;
+  }
+  atomic_store_explicit(&instance->comb_enabled, enabled, memory_order_relaxed);
   return true;
 }
 
