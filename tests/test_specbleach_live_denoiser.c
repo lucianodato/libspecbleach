@@ -220,6 +220,79 @@ static void test_noise_is_reduced(void) {
   printf("✓ Noise reduction passed\n");
 }
 
+/* Regression: at deep settings the R-tracked anchor used to fall below
+ * the learned noise floor (0.36 at -40 dB), so stationary noise counted
+ * as "above the anchor" and every band's gate sat half-open. Plain
+ * broadband reduction only reached ~20 dB. With the anchor clamped the
+ * gates must sit at the commanded floor on noise-only input. */
+static void test_deep_reduction_closes_gates_on_noise(void) {
+  specbleach_live_denoiser* engine =
+      specbleach_live_denoiser_initialize(SAMPLE_RATE);
+  TEST_ASSERT(engine != NULL, "initialize must succeed");
+
+  SpecbleachLiveDenoiserParameters params;
+  memset(&params, 0, sizeof(params));
+  params.reduction_gain = 0.01F; /* -40 dB floor */
+  params.attack_time = 0.005F;
+  params.release_time = 0.1F;
+  params.adaptive_noise = true;
+  params.noise_estimation_method = SPECBLEACH_LIVE_MARTIN;
+  params.threshold_db = 0.0F; /* default: the anchor bug lived here */
+  params.knee_db = 0.0F;
+  TEST_ASSERT(
+      specbleach_live_denoiser_load_parameters(engine, &params, sizeof(params)),
+      "load_parameters must succeed");
+
+  float input[BLOCK];
+  float output[BLOCK];
+  srand(11U);
+  for (int b = 0; b < 2000; b++) {
+    for (uint32_t i = 0U; i < BLOCK; i++) {
+      input[i] = ((float)rand() / (float)RAND_MAX) * 0.1F - 0.05F;
+    }
+    TEST_ASSERT(specbleach_live_denoiser_process(engine, BLOCK, input, output),
+                "process must succeed");
+  }
+  params.adaptive_noise = false;
+  TEST_ASSERT(
+      specbleach_live_denoiser_load_parameters(engine, &params, sizeof(params)),
+      "freeze must succeed");
+  for (int b = 0; b < 100; b++) {
+    for (uint32_t i = 0U; i < BLOCK; i++) {
+      input[i] = ((float)rand() / (float)RAND_MAX) * 0.1F - 0.05F;
+    }
+    TEST_ASSERT(specbleach_live_denoiser_process(engine, BLOCK, input, output),
+                "process must succeed");
+  }
+
+  float in[SPECBLEACH_LIVE_NUM_BANDS];
+  float out[SPECBLEACH_LIVE_NUM_BANDS];
+  float lo[SPECBLEACH_LIVE_NUM_BANDS];
+  float hi[SPECBLEACH_LIVE_NUM_BANDS];
+  TEST_ASSERT(specbleach_live_denoiser_get_band_levels(engine, in, out, NULL),
+              "band levels must succeed");
+  TEST_ASSERT(specbleach_live_denoiser_get_band_edges(engine, lo, hi),
+              "band edges must succeed");
+
+  uint32_t checked = 0U;
+  for (uint32_t k = 0U; k < SPECBLEACH_LIVE_NUM_BANDS; k++) {
+    if (hi[k] <= 0.0F) {
+      continue;
+    }
+    const float center = sqrtf(lo[k] * hi[k]);
+    if (center < 300.0F || center > 3000.0F || in[k] <= 0.0F) {
+      continue;
+    }
+    TEST_ASSERT(out[k] < in[k] * 0.02F,
+                "noise-only gate must sit at the -40 dB floor");
+    checked++;
+  }
+  TEST_ASSERT(checked >= 10U, "midband range must be covered");
+
+  specbleach_live_denoiser_free(engine);
+  printf("✓ Deep reduction gate closure passed\n");
+}
+
 static void test_odd_block_sizes(void) {
   specbleach_live_denoiser* engine =
       specbleach_live_denoiser_initialize(SAMPLE_RATE);
@@ -499,6 +572,7 @@ int main(void) {
   test_silence_stays_silent();
   test_tone_passes_through();
   test_noise_is_reduced();
+  test_deep_reduction_closes_gates_on_noise();
   test_odd_block_sizes();
   test_band_edges_match_design();
   test_band_levels_and_reset();

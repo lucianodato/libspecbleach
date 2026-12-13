@@ -320,8 +320,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #define NEIGHBOR_ERB_PER_KHZ (4.37F)
 #define NEIGHBOR_ERB_HALO_SHARE (0.5F)
 // Symmetric Hann shaped kernel, sums to 1.0 (shared by both axes)
-#define NEIGHBOR_KERNEL_W                                                      \
-  { 0.0625F, 0.25F, 0.375F, 0.25F, 0.0625F }
+#define NEIGHBOR_KERNEL_W {0.0625F, 0.25F, 0.375F, 0.25F, 0.0625F}
 
 // Must be >= search_time_past + search_time_future + patch_size for NLM caching
 // Using power-of-two (64U) for efficient modulo wrap-around and future headroom
@@ -497,17 +496,25 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 // Zero-latency 64-band Bark-spaced time-domain multiband gate (RX
 // Voice-style): causal biquad bank, per-band envelope + adaptive floor,
 // no worker thread, no FFT in the audio path.
-#define LIVE_NUM_BANDS 256U      // psychoacoustically spaced bandpass filters
-#define LIVE_BAND_OVERLAP (2.4F) // bandwidth overlap factor between bands
-#define LIVE_BAND_Q_MIN (0.5F)   // widest LF bands (stability, no ringing)
-#define LIVE_BAND_Q_MAX (24)     // narrowest mid bands: capped below design
-// need (~32) so capped bands widen and inter-band valleys stay
-// shallow, like the 64-band design (capped 12 vs need ~16). Bands
-// whose design Q stays BELOW the cap (the wide Bark slots above
-// ~10 kHz) keep their design width, so LIVE_BAND_OVERLAP is the only
-// lever on top-octave cascade coverage: 1.2 left a 20 % inter-band
-// overlap that collapsed closed-gate depth to -15 dB above 23 kHz
-// while the Q-capped mids held -65 dB.
+#define LIVE_NUM_BANDS                                                         \
+  64U // Bark-spaced analysis/control bands (RX Voice uses 64)
+/* Analysis bandwidth as a multiple of the band spacing. Deliberately wide:
+ * a strong tone leaks into its neighbours, and that leaked envelope is what
+ * opens the masking halo that keeps the tone intact through the synthesis
+ * cascade. Narrowing it measured worse (300 Hz tone -14.7 dB at R40 with
+ * 0.5x spacing vs -0.1 dB here) with no gain in noise reduction, because
+ * LIVE_ANCHOR_MIN already holds noise-only gates shut. */
+#define LIVE_ANALYSIS_OVERLAP (2.4F)
+/* Synthesis (cut) sections are narrower than the analysis bands: a closed
+ * section must not dull a nearby open tone. The per-band depth exponent
+ * (LIVE_PEAK_REF_CUT_DB) self-calibrates so narrower sections keep the
+ * commanded closed-gate depth. */
+#define LIVE_BAND_OVERLAP (1.4F)
+#define LIVE_BAND_Q_MIN (0.5F) // widest LF bands (stability, no ringing)
+/* A peaking biquad below Q ~1 is a shelf, so a closed 34 Hz section cut
+ * -4 dB an octave and a half up (-19 dB total on an open 300 Hz tone). */
+#define LIVE_SYNTH_Q_MIN (1.5F)
+#define LIVE_BAND_Q_MAX (24) // stability cap; not reached by the 64-band design
 #define LIVE_MIN_GAIN_DB (-40.0F)    // default attenuation floor G_min
 #define LIVE_ENV_ATTACK_SEC (0.002F) // envelope follower attack (dialogue-fast)
 #define LIVE_ENV_RELEASE_SEC (0.030F) // envelope follower release
@@ -599,6 +606,11 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #define LIVE_ANCHOR_REF_DB (12.0F)
 #define LIVE_ANCHOR_REF_LIN (0.25118864F) /* 10^(-12/20) */
 #define LIVE_ANCHOR_TRACK_EXP (0.75F)
+/* The R-tracked anchor must never fall under the learned floor: below 1
+ * a band sitting at its own noise floor counts as above the anchor and
+ * reopens, so deep settings stopped denoising (R40 noise-only residual
+ * measured ~20 dB against a -40 dB command). */
+#define LIVE_ANCHOR_MIN (1.0F)
 /* Voice-gated HF hold: dB of extra HF anchor per dB of Reduction
  * above the 12 dB reference, applied only while the lowband voice
  * gate fires. Fitted: +4 dB at R20 with the R-tracked HF tail below
@@ -681,36 +693,32 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  * few blocks). Flooring the cut keeps every section safely damped;
  * total depth still accumulates across neighboring sections. */
 #define LIVE_PEAK_CUT_MIN_DB (24.0F) // floor per-section attenuation
-/* Commanded-gain exponent (reference value at 1 kHz; per-band
- * peak_exp scales it inversely to section overlap so the closed-gate
- * response is flat). Raising the section gain to a fraction of the
- * commanded dB makes the white-noise reduction track the Reduction
- * slider (measured: -1 dB command: -1.0 broadband, -3 dB: -3.0).
+/* Fallback commanded-gain exponent for bands with no measurable cascade
+ * overlap (inactive / degenerate slots). Active bands use the
+ * self-calibrated per-band exponent from LIVE_PEAK_REF_CUT_DB.
  *
- * It must also de-compound the SERIAL cascade: at LIVE_BAND_OVERLAP
- * 2.4 a band's region is covered by ~1.5 peaking sections, so the
- * sections' dB cuts add. RX 10 Voice De-noise documents Reduction as
- * "the maximal depth of noise reduction that will occur per frequency
- * band", and black-boxing it confirms it honours that exactly (same
- * tone swept through the learned profile, knob = 12 dB):
- *   level (dBFS)   -55  -50  -45  -40  -35  -30
- *   RX 10         -12.1 -12.1 -10.7 -7.6 -5.3 -3.6
- *   ours @0.17    -17.7 -17.6 -12.4 -7.3 -4.3 -2.5
- * i.e. we hit the floor 5.6 dB DEEPER than the user asked for, which is
- * the mechanism behind the low-frequency speech being eaten (mixed-part
- * cut at 119 Hz: ours -13.0 vs RX -7.8) while the knob says 12. Scaling
- * the exponent down by ~0.71 returns the realized depth to the slider
- * marking without touching the flatness calibration (peak_exp is scaled
- * per band, so the whole cascade moves together and stays flat). */
+ * Background: the exponent de-compounds the SERIAL cascade. A section's
+ * realized depth is 2 * peak_exp * command_dB, and a band's region is
+ * covered by several peaking sections whose dB cuts add, so a raw
+ * exponent of 1 would overshoot the Reduction slider several times
+ * over. Calibrating per band keeps the closed-gate response flat and
+ * honours the slider. */
 #define LIVE_PEAK_GAIN_EXP (0.12F)
+/* Reference cut used at design time to measure the cascade overlap. The
+ * per-band exponent is -6 dB / overlap(at -6 dB), so a fully closed
+ * bank delivers the commanded depth at the reference band regardless
+ * of band count or section width. Without this, narrowing the synthesis
+ * sections (higher Q) silently halved the depth. */
+#define LIVE_PEAK_REF_CUT_DB (6.0F)
 /* Direct (1.0) notch Q... analysis slot geometry on synthesis.
  * NOTE: |H(w0)| = A^2 for this RBJ section (the cookbook's A is the
  * amplitude square root), so a section's real depth is 2 * peak_exp *
  * command_dB and LIVE_PEAK_CUT_MIN_DB floors it at 48 dB, not 24. */
 #define LIVE_PEAK_Q_MULT (1.0F)
-/* Joint gate groups: 64 Bark groups over the band bank (RX's "64
- * Bark gates"). Bands tile Bark uniformly, so groups of consecutive
- * bands are equal Bark slices. */
+/* Joint gate groups: one Bark group per band at 64 bands (the group
+ * layer is a no-op at this resolution; kept for the coarser
+ * configurations it was tuned for). Bands tile Bark uniformly, so
+ * groups of consecutive bands are equal Bark slices. */
 #define LIVE_NUM_GROUPS (64U)
 #define LIVE_GROUP_PEAK_TRIG (0.95F)
 

@@ -255,11 +255,6 @@ static void live_design_bank(specbleach_live_denoiser* self) {
       center = 20.0F;
     }
 
-    float bandwidth = (freq_hi - freq_lo) * LIVE_BAND_OVERLAP;
-    if (bandwidth < 20.0F) {
-      bandwidth = 20.0F;
-    }
-
     if (center >= max_edge || freq_hi <= freq_lo) {
       self->active[k] = 0U;
       self->b0[k] = 0.0F;
@@ -278,13 +273,30 @@ static void live_design_bank(specbleach_live_denoiser* self) {
       continue;
     }
 
+    const float spacing = freq_hi - freq_lo;
+    float bw_analysis = spacing * LIVE_ANALYSIS_OVERLAP;
+    float bw_synthesis = spacing * LIVE_BAND_OVERLAP;
+    if (bw_analysis < 20.0F) {
+      bw_analysis = 20.0F;
+    }
+    if (bw_synthesis < 20.0F) {
+      bw_synthesis = 20.0F;
+    }
+
     /* Clamp Q so LF bands stay stable and do not ring excessively. */
-    float q = center / bandwidth;
+    float q = center / bw_analysis;
     if (q < LIVE_BAND_Q_MIN) {
       q = LIVE_BAND_Q_MIN;
     }
     if (q > LIVE_BAND_Q_MAX) {
       q = LIVE_BAND_Q_MAX;
+    }
+    float q_synthesis = center / bw_synthesis;
+    if (q_synthesis < LIVE_SYNTH_Q_MIN) {
+      q_synthesis = LIVE_SYNTH_Q_MIN;
+    }
+    if (q_synthesis > LIVE_BAND_Q_MAX) {
+      q_synthesis = LIVE_BAND_Q_MAX;
     }
 
     const float w = 2.0F * SB_PI_F * center / sample_rate;
@@ -302,12 +314,10 @@ static void live_design_bank(specbleach_live_denoiser* self) {
     self->a2[k] = (1.0F - alpha) * a0_inv;
     /* Same slot geometry for the synthesis peaking section. */
     self->spk_cos[k] = cos_w;
-    /* Wider notch for synthesis (see LIVE_PEAK_Q_MULT). NOTE: easing
-     * spk_alpha wider toward the top octave for closed-gate HF depth
-     * was tried at x2.0 and x1.3 and reverted: every widened build
-     * CRASHes the plugin host, every revert passes. HF depth stays
-     * geometry-limited; fix by adding bands, not widening. */
-    self->spk_alpha[k] = sin_w / (2.0F * q * LIVE_PEAK_Q_MULT);
+    /* Synthesis section geometry: narrower than the analysis band
+     * (LIVE_BAND_OVERLAP) so a closed section does not dull a nearby
+     * open tone; the self-calibrated peak_exp restores the depth. */
+    self->spk_alpha[k] = sin_w / (2.0F * q_synthesis * LIVE_PEAK_Q_MULT);
     /* Bark group for the joint decision: uniform Bark tiling makes
      * consecutive bands equal Bark groups (see Pass 1b). */
     self->group[k] = (uint8_t)(((uint32_t)k * (uint32_t)LIVE_NUM_GROUPS) /
@@ -409,12 +419,21 @@ static void live_flatten_synthesis(specbleach_live_denoiser* self) {
     }
   }
   const float ref_overlap = overlap[ref];
+  /* Self-calibrating reference exponent: the reference cut (-6 dB per
+   * section) produces ref_overlap dB of cascade depth at the reference
+   * band, so an exponent of -6/ref_overlap makes a fully closed bank
+   * deliver the commanded reduction there whatever the band count or
+   * section width. The old constant 0.12 only matched the ~2.4-overlap
+   * wide-bell layout; higher-Q (narrower) bands get fewer overlaps and
+   * silently lost depth. */
+  const float e_ref = ref_overlap < -1e-6F ? -LIVE_PEAK_REF_CUT_DB / ref_overlap
+                                           : LIVE_PEAK_GAIN_EXP;
   for (uint32_t k = 0U; k < LIVE_NUM_BANDS; k++) {
     if (!self->active[k] || overlap[k] > -1e-6F) {
       self->peak_exp[k] = LIVE_PEAK_GAIN_EXP;
       continue;
     }
-    float e = LIVE_PEAK_GAIN_EXP * ref_overlap / overlap[k];
+    float e = e_ref * ref_overlap / overlap[k];
     if (e < 0.05F) {
       e = 0.05F;
     } else if (e > 2.0F) {
@@ -598,7 +617,8 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
   const float wener_anchor =
       threshold_mult * threshold_mult * LIVE_GATE_RLO_MULT * span *
       powf(g_min / LIVE_ANCHOR_REF_LIN, LIVE_ANCHOR_TRACK_EXP);
-  const float wener_inv_anchor = 1.0F / wener_anchor;
+  const float wener_inv_anchor =
+      1.0F / (wener_anchor > LIVE_ANCHOR_MIN ? wener_anchor : LIVE_ANCHOR_MIN);
   /* Voice-gated HF anchor lift (power ratio): under voice the HF
    * tail stays deep on weak harmonics (RX holds -14.2 vs our -10.3
    * at R20) while fricatives, pauses and noise-only stretches never
@@ -843,7 +863,7 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
     /* Pass 1b: joint gate decision per Bark GROUP, then drive each
      * band's gain toward its group's value.
      *
-     * 64 Bark groups over the 256 bands (RX's own "64 Bark gates"
+     * One Bark group per band at 64 bands (RX's own "64 Bark gates"
      * architecture): a group opens only when a member is FULLY open
      * (a real harmonic/sibilant peak), never on mid-level chatter -
      * a plain max opened everything (R12 body 0.26 -> 0.38) because
