@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Shared library soname**: Pre-1.0 soname now includes the minor version
   (`libspecbleach.so.0.5`), so an ABI-breaking minor upgrade can no longer
   satisfy an older plugin's package dependency and fail at load time.
+- **CMake package compatibility**: pre-1.0 `find_package(libspecbleach)`
+  requests now require the same minor version, matching the soname ABI policy.
 
 ### Improved & Refactored
 - Extracted the reusable spectral engine behind the denoiser facade and continued maintainability refactors; no behavior change.
