@@ -497,14 +497,22 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 // Zero-latency 64-band Bark-spaced time-domain multiband gate (RX
 // Voice-style): causal biquad bank, per-band envelope + adaptive floor,
 // no worker thread, no FFT in the audio path.
-#define LIVE_NUM_BANDS                                                         \
-  64U // Bark-spaced analysis/control bands (RX Voice uses 64)
-/* Analysis bandwidth as a multiple of the band spacing. Deliberately wide:
- * a strong tone leaks into its neighbours, and that leaked envelope is what
- * opens the masking halo that keeps the tone intact through the synthesis
- * cascade. Narrowing it measured worse (300 Hz tone -14.7 dB at R40 with
- * 0.5x spacing vs -0.1 dB here) with no gain in noise reduction, because
- * LIVE_ANCHOR_MIN already holds noise-only gates shut. */
+/* 64 Bark-spaced analysis/control bands (RX Voice uses 64). */
+#define LIVE_NUM_BANDS 64U
+/* Analysis biquads cascaded per band. Each stage is widened by
+ * 1/sqrt(2^(1/N)-1) so the N-stage cascade keeps the single-stage
+ * -3 dB bandwidth (per band, from its Bark slot) while its skirts
+ * steepen. Without the steep skirts a sustained tone leaks into bands
+ * octaves away and holds their gates open: a 1 kHz tone left 6-13 dB of
+ * reduction across the spectrum with one stage, 41-42 dB with four.
+ * Deeper cascades measured no further gain. */
+#define LIVE_ANALYSIS_STAGES 4U
+#define LIVE_ANALYSIS_Q_WIDEN (0.43502049F)
+/* Analysis bandwidth as a multiple of the band spacing. Wide on purpose:
+ * a strong tone leaks into its neighbours, and that leaked envelope opens
+ * the masking halo that keeps the tone intact through the synthesis
+ * cascade (0.5x spacing measured -10 dB of tone dulling at R40 against
+ * -4.6 dB here, with the same noise reduction). */
 #define LIVE_ANALYSIS_OVERLAP (2.4F)
 /* Synthesis (cut) sections are narrower than the analysis bands: a closed
  * section must not dull a nearby open tone. The per-band depth exponent

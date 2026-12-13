@@ -69,10 +69,10 @@ struct specbleach_live_denoiser { // NOLINT(readability-identifier-naming)
   float b2[LIVE_NUM_BANDS];
   float a1[LIVE_NUM_BANDS];
   float a2[LIVE_NUM_BANDS];
-  float x1[LIVE_NUM_BANDS];
-  float x2[LIVE_NUM_BANDS];
-  float y1[LIVE_NUM_BANDS];
-  float y2[LIVE_NUM_BANDS];
+  float x1[LIVE_NUM_BANDS][LIVE_ANALYSIS_STAGES];
+  float x2[LIVE_NUM_BANDS][LIVE_ANALYSIS_STAGES];
+  float y1[LIVE_NUM_BANDS][LIVE_ANALYSIS_STAGES];
+  float y2[LIVE_NUM_BANDS][LIVE_ANALYSIS_STAGES];
   uint8_t active[LIVE_NUM_BANDS];
 
   /* Per-band control state. env is a fast amplitude follower on the
@@ -302,7 +302,7 @@ static void live_design_bank(specbleach_live_denoiser* self) {
     const float w = 2.0F * SB_PI_F * center / sample_rate;
     const float sin_w = sinf(w);
     const float cos_w = cosf(w);
-    const float alpha = sin_w / (2.0F * q);
+    const float alpha = sin_w / (2.0F * q * LIVE_ANALYSIS_Q_WIDEN);
     const float a0 = 1.0F + alpha;
     const float a0_inv = 1.0F / a0;
 
@@ -697,15 +697,22 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
         continue;
       }
 
-      /* RBJ bandpass, direct form I on the dry input sample. */
-      const float y = instance->b0[k] * x + instance->b1[k] * instance->x1[k] +
-                      instance->b2[k] * instance->x2[k] -
-                      instance->a1[k] * instance->y1[k] -
-                      instance->a2[k] * instance->y2[k];
-      instance->x2[k] = instance->x1[k];
-      instance->x1[k] = x;
-      instance->y2[k] = instance->y1[k];
-      instance->y1[k] = y;
+      /* Cascaded RBJ bandpass, direct form I on the dry input sample:
+       * the cascade steepens the skirts (the tone rejection that keeps
+       * distant bands shut) while LIVE_ANALYSIS_Q_WIDEN keeps the
+       * composite bandwidth equal to the single-stage design. */
+      float y = x;
+      for (uint32_t s = 0U; s < LIVE_ANALYSIS_STAGES; s++) {
+        const float in = y;
+        y = instance->b0[k] * in + instance->b1[k] * instance->x1[k][s] +
+            instance->b2[k] * instance->x2[k][s] -
+            instance->a1[k] * instance->y1[k][s] -
+            instance->a2[k] * instance->y2[k][s];
+        instance->x2[k][s] = instance->x1[k][s];
+        instance->x1[k][s] = in;
+        instance->y2[k][s] = instance->y1[k][s];
+        instance->y1[k][s] = y;
+      }
 
       /* Envelope follower with fast attack / slow release. */
       const float mag = fabsf(y);
