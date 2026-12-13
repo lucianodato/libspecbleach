@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(libspecbleach VERSION 0.4.1 LANGUAGES C)
+project(libspecbleach VERSION 0.5.0 LANGUAGES C)
 
 # Guard against drift between the project version and the static
 # include/specbleach_version.h macros (single source of truth: this file).
@@ -404,10 +404,17 @@ if(SPECBLEACH_INSTALL)
         INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/libspecbleach
     )
 
+    # ABI policy: pre-1.0 minor releases may break the API/ABI, so find_package
+    # must stay within the same minor version. 1.0+ uses normal major compat.
+    set(SPECBLEACH_PACKAGE_COMPATIBILITY SameMajorVersion)
+    if(PROJECT_VERSION_MAJOR EQUAL 0)
+        set(SPECBLEACH_PACKAGE_COMPATIBILITY SameMinorVersion)
+    endif()
+
     write_basic_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/libspecbleachConfigVersion.cmake"
         VERSION ${PROJECT_VERSION}
-        COMPATIBILITY SameMajorVersion
+        COMPATIBILITY ${SPECBLEACH_PACKAGE_COMPATIBILITY}
     )
 
     install(EXPORT libspecbleachTargets

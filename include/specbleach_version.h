@@ -49,17 +49,17 @@ extern "C" {
 /**
  * Minor version component of the library release.
  */
-#define SPECBLEACH_VERSION_MINOR 4
+#define SPECBLEACH_VERSION_MINOR 5
 
 /**
  * Patch version component of the library release.
  */
-#define SPECBLEACH_VERSION_PATCH 1
+#define SPECBLEACH_VERSION_PATCH 0
 
 /**
- * Release version as a string literal (e.g., "0.4.1").
+ * Release version as a string literal (e.g., "0.5.0").
  */
-#define SPECBLEACH_VERSION_STRING "0.4.1"
+#define SPECBLEACH_VERSION_STRING "0.5.0"
 
 /**
  * Returns the runtime version banner ("libspecbleach " +
