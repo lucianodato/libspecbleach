@@ -468,18 +468,7 @@ static void live_derive_control_coeffs(specbleach_live_denoiser* self) {
    * quicken with Reduction (50 ms at R12 keeps the tuned match
    * exact, 8 ms at R20 opens harmonic peaks for binary contrast).
    * Derived from the slider gain floor, clamped both ends. */
-  {
-    const float gm = self->parameters.reduction_gain;
-    const float rdb = -20.0F * log10f(gm > 1.0e-6F ? gm : 1.0e-6F);
-    float asec =
-        LIVE_SNR_SMOOTH_SEC - LIVE_HF_ATK_TRACK * (rdb - LIVE_ANCHOR_REF_DB);
-    if (asec < LIVE_SNR_ATTACK_HF_MIN_SEC) {
-      asec = LIVE_SNR_ATTACK_HF_MIN_SEC;
-    } else if (asec > LIVE_SNR_SMOOTH_SEC) {
-      asec = LIVE_SNR_SMOOTH_SEC;
-    }
-    self->snr_attack_hf = live_time_to_coeff(asec, sample_rate);
-  }
+  self->snr_attack_hf = self->snr_attack;
   self->peak_a_floor = powf(10.0F, -LIVE_PEAK_CUT_MIN_DB / 20.0F);
   self->follow_down = live_time_to_coeff(LIVE_FOLLOW_DOWN_SEC, sample_rate);
   self->follow_up = live_time_to_coeff(LIVE_FOLLOW_UP_SEC, sample_rate);
@@ -591,7 +580,6 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
   const float gate_attack = instance->gate_attack;
   const float gate_release = instance->gate_release;
   const float snr_attack = instance->snr_attack;
-  const float snr_attack_hf = instance->snr_attack_hf;
   const float snr_release = instance->snr_release;
   const float follow_down = instance->follow_down;
   const float follow_up = instance->follow_up;
@@ -600,76 +588,13 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
   const uint32_t i_hf = instance->i_hf;
   const bool adaptive = instance->parameters.adaptive_noise;
   const float knee_ratio = powf(10.0F, -instance->parameters.knee_db / 20.0F);
-  /* Gain-law constants (block-level: every term depends only on the
-   * slider set, so none of it belongs in the per-band/per-sample loop).
-   *   reduction_db  the slider cut recovered from g_min, so the tail
-   *                 below is expressed in dB against the knob itself.
-   *   wener_anchor  the SNR (band power / learned floor) at which the
-   *                 cut starts to relax: Threshold shifts it (raise
-   *                 Threshold = believe more of the signal is noise =
-   *                 cut harder), Knee widens it in the same direction
-   *                 the old r_hi did. At the defaults (Threshold 0 dB,
-   *                 Knee 0 dB) the factor is exactly 1.0, so a band
-   *                 sitting at the learned floor is cut by exactly the
-   *                 slider marking. */
-  const float reduction_db = -20.0F * log10f(g_min > 1.0e-6F ? g_min : 1.0e-6F);
+  /* Spectral-subtraction gain reference: the learned noise floor
+   * offset by Threshold (raise = believe more of the band is noise =
+   * cut harder) and Knee (same direction). At Threshold/Knee 0 the
+   * scale is 1.0, so a band sitting at the floor has nu = 1 and takes
+   * the Reduction floor; bands above it get a small continuous cut. */
   const float span = 1.0F + (1.0F - knee_ratio) * (LIVE_GATE_OPEN_RATIO - 1.0F);
-  const float wener_anchor =
-      threshold_mult * threshold_mult * LIVE_GATE_RLO_MULT * span *
-      powf(g_min / LIVE_ANCHOR_REF_LIN, LIVE_ANCHOR_TRACK_EXP);
-  const float wener_inv_anchor =
-      1.0F / (wener_anchor > LIVE_ANCHOR_MIN ? wener_anchor : LIVE_ANCHOR_MIN);
-  /* Voice-gated HF anchor lift (power ratio): under voice the HF
-   * tail stays deep on weak harmonics (RX holds -14.2 vs our -10.3
-   * at R20) while fricatives, pauses and noise-only stretches never
-   * engage the voice gate (fires 65% vowels / 0% fricatives /
-   * never without lowband energy) so sibilance and floors are
-   * untouched. R-tracked from the 12 dB reference, clamped at 0
-   * below it, so the tuned 12 dB match is untouched. */
-  float hf_lift_db = LIVE_HF_TRACK_DB * (reduction_db - LIVE_ANCHOR_REF_DB);
-  if (hf_lift_db < 0.0F) {
-    hf_lift_db = 0.0F;
-  }
-  const float hf_voice_lift = powf(10.0F, hf_lift_db / 10.0F);
-  /* HF tail tracks the knob like the anchor: RX's expansion ratio
-   * rises with Reduction (R12 HF tones release like a=0.6, R20
-   * vowel peaks need a=0.9 for binary contrast). 0.6 at/under R12
-   * so the tuned 12 dB match is untouched. */
-  float hf_tail = LIVE_GAIN_TAIL_EXP +
-                  LIVE_HF_TAIL_TRACK * (reduction_db - LIVE_ANCHOR_REF_DB);
-  if (hf_tail < LIVE_GAIN_TAIL_EXP) {
-    hf_tail = LIVE_GAIN_TAIL_EXP;
-  }
-  /* Lowband anchor lift: RX demands more SNR to open low gates (its
-   * low node sits hotter), so buried voice lows stay shut instead of
-   * leaking. Full lift at/below LOW_FULL_HZ, tapering to none at
-   * LOW_TOP_HZ (log-frequency). Block-level like the anchor itself;
-   * the floor (nu <= 1) is untouched. */
-  float inv_anchor[LIVE_NUM_BANDS];
-  {
-    const float log_lo = logf(LIVE_LOW_LIFT_FULL_HZ);
-    const float log_hi = logf(LIVE_LOW_LIFT_TOP_HZ);
-    const float lift_track =
-        LIVE_LIFT_TRACK_DB * (reduction_db - LIVE_ANCHOR_REF_DB);
-    uint32_t k = 0U;
-    for (k = 0U; k < LIVE_NUM_BANDS; k++) {
-      float lift_db = 0.0F;
-      if (instance->active[k] && instance->band_lo_hz[k] > 0.0F &&
-          instance->band_hi_hz[k] > 0.0F) {
-        const float c =
-            sqrtf(instance->band_lo_hz[k] * instance->band_hi_hz[k]);
-        if (c <= LIVE_LOW_LIFT_FULL_HZ) {
-          lift_db = LIVE_LOW_LIFT_DB + lift_track;
-        } else if (c < LIVE_LOW_LIFT_TOP_HZ) {
-          lift_db = LIVE_LOW_LIFT_DB * (logf(c) - log_hi) / (log_lo - log_hi);
-        }
-      }
-      if (lift_db < 0.0F) {
-        lift_db = 0.0F;
-      }
-      inv_anchor[k] = wener_inv_anchor / powf(10.0F, lift_db / 10.0F);
-    }
-  }
+  const float spectral_scale = 1.0F / (threshold_mult * threshold_mult * span);
   /* Learn: drop the floor so it re-converges on the current input. */
   if (atomic_exchange_explicit(&instance->reset_floor, false,
                                memory_order_acq_rel)) {
@@ -756,11 +681,9 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
                 m_env > LIVE_FOLLOW_MIDRATIO * (m_noise + SPECTRAL_EPSILON);
       }
 
-      /* Decision-directed smoothing of the instantaneous power SNR:
-       * fast attack opens as soon as signal rises above the floor,
-       * slow release collapses the noise's own fluctuation so the
-       * gate target is steady (the time-domain analog of the full
-       * denoiser's DD smoothing). */
+      /* Smooth the instantaneous power SNR symmetrically (50 ms):
+       * long enough to average noise-only band-power fluctuation below
+       * the subtraction floor, short enough to follow speech. */
       /* HF residual follower: voice-gated minima tracker. While
        * voice is present slow[] falls fast toward local minima (the
        * hiss under speech) and climbs back slowly, so it estimates
@@ -783,73 +706,22 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
       }
       float lsnr = instance->r[k];
       const float inst_r = power / (floor_eff + SPECTRAL_EPSILON);
-      /* HF attack runs faster (R-tracked): harmonic peaks open fully
-       * for a frame or two while valleys stay shut - RX is
-       * near-binary under voice. Release stays slow everywhere so
-       * noise chatter still integrates out (a fast HF release was
-       * tried: better vowel frame-mean but worse body at both
-       * depths - it overfits the diagnostic). */
-      const float sa = k >= i_hf ? snr_attack_hf : snr_attack;
-      lsnr += (inst_r > lsnr ? sa : snr_release) * (inst_r - lsnr);
+      lsnr += (inst_r > lsnr ? snr_attack : snr_release) * (inst_r - lsnr);
       instance->r[k] = lsnr;
 
+      /* Spectral-subtraction gain (Berouti/Wiener with alpha = 1):
+       * continuous in nu, the smoothed band SNR against the learned
+       * floor. Mixed bands get a small continuous reduction instead of
+       * snapping between the floor and unity, which is what makes an
+       * STFT-style subtractor sound smooth rather than like a gate;
+       * noise-only bands (nu <= 1) sit on the Reduction floor. */
+      const float nu = lsnr * spectral_scale;
+      const float g_floor2 = g_min * g_min;
       float target;
-      /* RX-shaped gain law: the cut is expressed in dB against the
-       * slider and relaxes as a POWER of the SNR above the anchor
-       *
-       *     cut_dB = Reduction_dB * nu^(-a),   nu = lsnr / anchor
-       *     G      = 10^(-cut_dB/20),  clamped to [g_min, 1]
-       *
-       * Two properties were measured off RX 10 Voice De-noise by
-       * sweeping a pure tone through its learned profile (knob = 12 dB,
-       * 1 kHz, level relative to the point where the full cut ends):
-       *   d (dB)   3     8    13    18    23    28    33    38
-       *   RX cut  -10.7  -7.6  -5.3  -3.6  -2.5  -1.7  -1.1  -0.8
-       * which is 12 * 10^(-d/32.4) to within 0.5 dB, i.e. a constant
-       * -0.30 dB of cut per dB of SNR. The old Wiener rational
-       * G = (nu/(1+nu))^p pinned the same floor but reached it far too
-       * fast - it gave back half of RX's cut by d = 8 and all of it by
-       * d = 20, which is precisely why the mixed part measured -0.4 dB
-       * where RX held -1.3 dB and the background stayed audible under
-       * speech. nu <= 1 keeps the exact floor, so the noise-only probe
-       * and the slider meaning are unchanged. */
-      float nu = lsnr * inv_anchor[k];
-      /* Voice-gated HF hold: hotter anchor while voice is present so
-       * weak harmonics cannot open the tail (fricatives never engage
-       * the gate, so sibilance still opens). k >= i_hf always runs
-       * after the gate completes (k == n_voice), so voice is valid. */
-      if (voice && k >= i_hf) {
-        nu /= hf_voice_lift;
-      }
-      if (nu <= 1.0F) {
+      if (nu <= LIVE_SS_ALPHA) {
         target = g_min;
       } else {
-        /* Power-subtraction gain (Berouti-style, STFT-subtractor
-         * family): G = sqrt(max(1 - alpha/nu, g_min^2)), alpha
-         * SNR-adaptive (LIVE_SS_*). At/below the anchor the floor
-         * keeps probe and slider meaning; just above it the
-         * over-subtraction holds near-floor where the old nu^-tail
-         * law already released to half-cut - that is the deeper
-         * mixed-section cut (vowel frame-mean exact vs RX). In HF
-         * alpha scales with the R-tracked tail ratio, preserving
-         * hiss/harmonic contrast. Sibilance overcut is worked on
-         * separately, not by cooling this law. */
-        const float seg_snr = 10.0F * log10f(nu);
-        float alpha;
-        if (seg_snr <= LIVE_SS_SNR_LO_DB) {
-          alpha = LIVE_SS_ALPHA_HI;
-        } else if (seg_snr >= LIVE_SS_SNR_HI_DB) {
-          alpha = 1.0F;
-        } else {
-          alpha = LIVE_SS_ALPHA_HI -
-                  (LIVE_SS_ALPHA_HI - 1.0F) * (seg_snr - LIVE_SS_SNR_LO_DB) /
-                      (LIVE_SS_SNR_HI_DB - LIVE_SS_SNR_LO_DB);
-        }
-        if (k >= i_hf) {
-          alpha *= hf_tail / LIVE_GAIN_TAIL_EXP;
-        }
-        const float g_floor2 = g_min * g_min;
-        const float g2 = 1.0F - alpha / nu;
+        const float g2 = 1.0F - LIVE_SS_ALPHA / nu;
         if (g2 <= g_floor2) {
           target = g_min;
         } else if (g2 >= 1.0F) {

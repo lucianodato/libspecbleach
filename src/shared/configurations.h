@@ -527,15 +527,13 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #define LIVE_MIN_GAIN_DB (-40.0F)    // default attenuation floor G_min
 #define LIVE_ENV_ATTACK_SEC (0.002F) // envelope follower attack (dialogue-fast)
 #define LIVE_ENV_RELEASE_SEC (0.030F) // envelope follower release
-/* Power-SNR smoothing (DD prior): opening is SLOW (nicks onsets
- * like RX instead of pumping through them) and closing is FAST
- * (no hangover bridging gaps). Asymmetric by measurement: slow
- * symmetric smoothing hung 150 ms of openness across gaps (hotter
- * onsets, worse bodies); the old symmetric 50 ms is kept as the
- * HF clamp ceiling. */
+/* Power-SNR smoothing for the spectral-subtraction law: symmetric
+ * 50 ms averages the noise's own band-power fluctuation so noise-only
+ * bands stay below the over-subtraction floor, without the 150 ms
+ * opening hang that asymmetric gating needed. */
 #define LIVE_SNR_SMOOTH_SEC (0.050F)
-#define LIVE_SNR_ATTACK_SEC (0.150F)
-#define LIVE_SNR_RELEASE_SEC (0.025F)
+#define LIVE_SNR_ATTACK_SEC (0.050F)
+#define LIVE_SNR_RELEASE_SEC (0.050F)
 #define LIVE_SNR_ATTACK_HF_MIN_SEC (0.008F)
 #define LIVE_HF_ATK_TRACK (0.00525F)
 
@@ -669,11 +667,11 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  * (corpus body 0.99 -> 2.23, clean -1.01 -> -3.70). */
 #define LIVE_GAIN_TAIL_EXP (0.6F)
 #define LIVE_HF_TAIL_TRACK (0.0375F)
-/* Power-subtraction over-subtraction (Berouti-style, SNR-adaptive):
- * aggressive at low SNR, unity when clean. */
-#define LIVE_SS_ALPHA_HI (4.75F)
-#define LIVE_SS_SNR_LO_DB (-5.0F)
-#define LIVE_SS_SNR_HI_DB (20.0F)
+/* Power-subtraction over-subtraction (Berouti-style): the band gain is
+ * sqrt(max(1 - alpha / nu, g_min^2)) with nu = smoothed SNR against
+ * the learned floor. alpha = 1 is the plain power-subtraction/Wiener
+ * target: a continuous small cut in mixed bands instead of a gate. */
+#define LIVE_SS_ALPHA (2.0F)
 /* Voice-gated HF residual follower: black-box A/B shows RX holding
  * HF cut through speech (uniform ~-9 dB/frame Italian body) while
  * leaving stationary hiss open (probe ~0 dB) - impossible for any
