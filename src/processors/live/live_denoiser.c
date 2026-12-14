@@ -594,9 +594,9 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
    * scale is 1.0, so a band sitting at the floor has nu = 1 and takes
    * the Reduction floor; bands above it get a small continuous cut. */
   const float span = 1.0F + (1.0F - knee_ratio) * (LIVE_GATE_OPEN_RATIO - 1.0F);
-  const float spectral_scale = 1.0F / (threshold_mult * threshold_mult * span);
-  const float reduction_db =
-      -20.0F * log10f(g_min > 1.0e-6F ? g_min : 1.0e-6F);
+  const float spectral_scale =
+      1.0F / (LIVE_GATE_RLO_MULT * threshold_mult * threshold_mult * span);
+  const float reduction_db = -20.0F * log10f(g_min > 1.0e-6F ? g_min : 1.0e-6F);
   /* Learn: drop the floor so it re-converges on the current input. */
   if (atomic_exchange_explicit(&instance->reset_floor, false,
                                memory_order_acq_rel)) {

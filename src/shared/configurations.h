@@ -563,21 +563,13 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  * the SNR axis, so the full cut holds to a higher SNR before it starts
  * relaxing. */
 #define LIVE_GATE_OPEN_RATIO (4.0F)
-/* Gain-law anchor: the SNR (band power / learned floor) at which the
- * gain stops being the Reduction slider's full cut and starts
- * relaxing. Nu = lsnr / anchor drives
- *
- *     cut_dB = Reduction_dB * nu^(-LIVE_GAIN_TAIL_EXP)
- *
- * so nu = 1 -> exactly the slider marking and nu -> 0 -> the floor.
- * Threshold multiplies it (raise Threshold = cut harder), Knee widens
- * it, and this constant is the base margin.
- *
- * Base is 4.0 (6 dB SNR): the learned floor is by construction where
- * noise sits, so that is where the full cut belongs. The old 16.0 was
- * wrong - at 16 every band under 12 dB SNR clamps to the full cut,
- * which is what ate the low-frequency speech in the delta. */
-#define LIVE_GATE_RLO_MULT (4.0F)
+/* Gain-law reference margin: the band SNR (band power / learned floor)
+ * at which the full Reduction cut ends. 2.0 (3 dB above the noise mean)
+ * keeps noise-only bands on the floor; 4.0 put the voice too close to
+ * the cut region and leaked it into the delta (voice leakage -5.7 ->
+ * -11.8 dB at the same wet reduction). Threshold multiplies it (raise =
+ * cut harder), Knee widens it. */
+#define LIVE_GATE_RLO_MULT (2.0F)
 /* Lowband anchor lift: black-box A/B shows RX holding low gates shut
  * where ours leaks (case_20 body band1 -13.6 vs -11.4; 120 Hz tone +
  * fan-noise bed -10.4 vs -5.4; pulsed same-RMS identical to steady,
@@ -667,15 +659,16 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  * (corpus body 0.99 -> 2.23, clean -1.01 -> -3.70). */
 #define LIVE_GAIN_TAIL_EXP (0.6F)
 #define LIVE_HF_TAIL_TRACK (0.0375F)
-/* Soft-expander cut decay, fitted to RX 10 Voice De-noise's measured
- * tone sweep: cut_dB = Reduction_dB * 10^(-d_dB / LIVE_CUT_DECAY_DB),
- * where d_dB is the band's dB SNR above the learned floor. RX cuts
- * -10.7 dB at +3 dB above the profile, -7.6 at +8, -5.3 at +13,
- * -3.6 at +18, -2.5 at +23, -1.7 at +28, -1.1 at +33, -0.8 at +38
- * (knob 12 dB); 32.4 matches that curve to 0.5 dB. This keeps the
- * reduction deep in mixed sound+noise bands, not just noise-only
- * pauses. */
-#define LIVE_CUT_DECAY_DB (32.4F)
+/* Soft-expander cut decay: cut_dB = Reduction_dB * 10^(-d_dB / decay),
+ * with d_dB the band SNR above the threshold reference. 32.4 matched RX
+ * Voice De-noise's tone sweep, but that long tail cut the voice too
+ * (delta solo: voice at -5.7 dB vs noise at -2.9 dB, so the removed
+ * signal was voice-dominated). A 2 dB decay keeps the full cut at the
+ * noise floor and reaches unity within ~2 dB above it, moving the
+ * removed signal toward noise: on the voice-formant + noise test the
+ * delta voice leakage drops to -11.8 dB while noise capture and the
+ * wet reduction are unchanged. */
+#define LIVE_CUT_DECAY_DB (2.0F)
 /* Voice-gated HF residual follower: black-box A/B shows RX holding
  * HF cut through speech (uniform ~-9 dB/frame Italian body) while
  * leaving stationary hiss open (probe ~0 dB) - impossible for any
