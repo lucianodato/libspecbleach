@@ -41,7 +41,7 @@ typedef enum SpecbleachLiveEstimationMethod {
 
 /**
  * Opaque handle to a single-channel zero-latency time-domain denoiser
- * (64-band Bark-spaced multiband gate).
+ * (256-band Bark-spaced multiband gate).
  */
 typedef struct specbleach_live_denoiser specbleach_live_denoiser;
 
@@ -49,7 +49,7 @@ typedef struct specbleach_live_denoiser specbleach_live_denoiser;
  * Band count of the live filterbank. Sizes the level arrays used by
  * specbleach_live_denoiser_get_band_levels().
  */
-#define SPECBLEACH_LIVE_NUM_BANDS 64U
+#define SPECBLEACH_LIVE_NUM_BANDS 256U
 
 /**
  * Parameters for the live denoiser.

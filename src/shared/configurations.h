@@ -494,11 +494,14 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 
 /* --------------------------------------------------------------- */
 /* ------------------- LIVE (multiband gate) ------------------- */
-// Zero-latency 64-band Bark-spaced time-domain multiband gate (RX
-// Voice-style): causal biquad bank, per-band envelope + adaptive floor,
-// no worker thread, no FFT in the audio path.
-/* 64 Bark-spaced analysis/control bands (RX Voice uses 64). */
-#define LIVE_NUM_BANDS 64U
+// Zero-latency Bark-spaced time-domain multiband gate (RX Voice-style):
+// causal biquad bank, per-band envelope + adaptive floor, no worker
+// thread, no FFT in the audio path.
+/* 256 Bark-spaced bands: 64 bands put the first inter-harmonic bin at
+ * F0=100 too close to the harmonic (40-60 Hz spacing) to ever close;
+ * 256 puts ~10 Hz bands at 150 Hz so the valley band can be isolated
+ * from the harmonic's skirt. */
+#define LIVE_NUM_BANDS 256U
 /* Analysis biquads cascaded per band. Each stage is widened by
  * 1/sqrt(2^(1/N)-1) so the N-stage cascade keeps the single-stage
  * -3 dB bandwidth (per band, from its Bark slot) while its skirts
@@ -508,22 +511,26 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  * Deeper cascades measured no further gain. */
 #define LIVE_ANALYSIS_STAGES 4U
 #define LIVE_ANALYSIS_Q_WIDEN (0.43502049F)
-/* Analysis bandwidth as a multiple of the band spacing. Wide on purpose:
- * a strong tone leaks into its neighbours, and that leaked envelope opens
- * the masking halo that keeps the tone intact through the synthesis
- * cascade (0.5x spacing measured -10 dB of tone dulling at R40 against
- * -4.6 dB here, with the same noise reduction). */
-#define LIVE_ANALYSIS_OVERLAP (2.4F)
+/* Analysis bandwidth as a multiple of the band spacing. At 256 bands
+ * 1.0x spacing with 4-stage skirts rejects a harmonic's skirt below the
+ * inter-harmonic band's anchor at threshold >0 while still opening the
+ * harmonic's own band; narrower widths lowered the in-band noise floor
+ * faster than the skirt and kept the valley open. */
+#define LIVE_ANALYSIS_OVERLAP (1.0F)
 /* Synthesis (cut) sections are narrower than the analysis bands: a closed
  * section must not dull a nearby open tone. The per-band depth exponent
  * (LIVE_PEAK_REF_CUT_DB) self-calibrates so narrower sections keep the
  * commanded closed-gate depth. */
-#define LIVE_BAND_OVERLAP (1.4F)
+#define LIVE_BAND_OVERLAP (1.0F)
 #define LIVE_BAND_Q_MIN (0.5F) // widest LF bands (stability, no ringing)
 /* A peaking biquad below Q ~1 is a shelf, so a closed 34 Hz section cut
  * -4 dB an octave and a half up (-19 dB total on an open 300 Hz tone). */
 #define LIVE_SYNTH_Q_MIN (1.5F)
-#define LIVE_BAND_Q_MAX (24) // stability cap; not reached by the 64-band design
+#define LIVE_BAND_Q_MAX (64) // stability cap for dense narrow bands
+/* Floor for the per-band bandwidth. 20 Hz was too wide to isolate a
+ * 100 Hz fundamental's skirt from the inter-harmonic bin; 4 Hz lets the
+ * 150 Hz band close at F0=100 while Q_MAX caps it at high frequencies. */
+#define LIVE_BAND_MIN_BW_HZ (4.0F)
 #define LIVE_MIN_GAIN_DB (-40.0F)    // default attenuation floor G_min
 #define LIVE_ENV_ATTACK_SEC (0.002F) // envelope follower attack (dialogue-fast)
 #define LIVE_ENV_RELEASE_SEC (0.030F) // envelope follower release
@@ -724,10 +731,10 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  * amplitude square root), so a section's real depth is 2 * peak_exp *
  * command_dB and LIVE_PEAK_CUT_MIN_DB floors it at 48 dB, not 24. */
 #define LIVE_PEAK_Q_MULT (1.0F)
-/* Joint gate groups: one Bark group per band at 64 bands (the group
- * layer is a no-op at this resolution; kept for the coarser
- * configurations it was tuned for). Bands tile Bark uniformly, so
- * groups of consecutive bands are equal Bark slices. */
+/* Joint gate groups: 64 groups over 256 bands (4 consecutive bands
+ * each). The group OR keeps the harmonic's tonal halo open across its
+ * four bands; per-band groups raised harmonic loss without improving
+ * the F0=100 notch. */
 #define LIVE_NUM_GROUPS (64U)
 #define LIVE_GROUP_PEAK_TRIG (0.95F)
 

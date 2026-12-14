@@ -276,11 +276,11 @@ static void live_design_bank(specbleach_live_denoiser* self) {
     const float spacing = freq_hi - freq_lo;
     float bw_analysis = spacing * LIVE_ANALYSIS_OVERLAP;
     float bw_synthesis = spacing * LIVE_BAND_OVERLAP;
-    if (bw_analysis < 20.0F) {
-      bw_analysis = 20.0F;
+    if (bw_analysis < LIVE_BAND_MIN_BW_HZ) {
+      bw_analysis = LIVE_BAND_MIN_BW_HZ;
     }
-    if (bw_synthesis < 20.0F) {
-      bw_synthesis = 20.0F;
+    if (bw_synthesis < LIVE_BAND_MIN_BW_HZ) {
+      bw_synthesis = LIVE_BAND_MIN_BW_HZ;
     }
 
     /* Clamp Q so LF bands stay stable and do not ring excessively. */
