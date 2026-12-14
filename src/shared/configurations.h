@@ -517,10 +517,11 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  * harmonic's own band; narrower widths lowered the in-band noise floor
  * faster than the skirt and kept the valley open. */
 #define LIVE_ANALYSIS_OVERLAP (1.0F)
-/* Synthesis (cut) sections are narrower than the analysis bands: a closed
- * section must not dull a nearby open tone. The per-band depth exponent
- * (LIVE_PEAK_REF_CUT_DB) self-calibrates so narrower sections keep the
- * commanded closed-gate depth. */
+/* Synthesis (cut) sections use the same spacing as the analysis bands.
+ * Narrower cuts (0.6x) preserved harmonics slightly better but gave up
+ * 3-5 dB of broad valley reduction; wider cuts dulled harmonics more.
+ * The per-band depth exponent (LIVE_PEAK_REF_CUT_DB) self-calibrates so
+ * the commanded closed-gate depth holds. */
 #define LIVE_BAND_OVERLAP (1.0F)
 #define LIVE_BAND_Q_MIN (0.5F) // widest LF bands (stability, no ringing)
 /* A peaking biquad below Q ~1 is a shelf, so a closed 34 Hz section cut
