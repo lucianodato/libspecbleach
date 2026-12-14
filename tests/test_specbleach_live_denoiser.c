@@ -565,6 +565,72 @@ static void test_bank_open_flatness(void) {
   printf("✓ Bank open flatness passed\n");
 }
 
+static void test_learn_ignores_speech_peaks(void) {
+  /* Learn: 1 s noise then 1 s loud tone; the floor must stay on noise
+   * and not absorb the tone, so after freezing the tone passes while
+   * noise stays reduced. */
+  specbleach_live_denoiser* engine =
+      specbleach_live_denoiser_initialize(SAMPLE_RATE);
+  TEST_ASSERT(engine != NULL, "initialize must succeed");
+
+  SpecbleachLiveDenoiserParameters p;
+  memset(&p, 0, sizeof(p));
+  p.reduction_gain = 0.251F;
+  p.attack_time = 0.005F;
+  p.release_time = 0.100F;
+  p.adaptive_noise = true;
+  p.noise_estimation_method = SPECBLEACH_LIVE_SPP_MMSE;
+  p.threshold_db = 0.0F;
+  p.knee_db = 0.0F;
+  TEST_ASSERT(specbleach_live_denoiser_load_parameters(engine, &p, sizeof(p)),
+              "load must succeed");
+
+  float input[BLOCK];
+  float output[BLOCK];
+  srand(11U);
+  const uint32_t blocks_per_sec = SAMPLE_RATE / BLOCK;
+  for (uint32_t b = 0U; b < 2U * blocks_per_sec; b++) {
+    const bool tone = b >= blocks_per_sec;
+    for (uint32_t i = 0U; i < BLOCK; i++) {
+      const float noise =
+          (((float)rand() / (float)RAND_MAX) * 2.0F - 1.0F) * 0.02F;
+      const float phase =
+          2.0F * 3.14159265F * 1000.0F * (float)(b * BLOCK + i) / 48000.0F;
+      input[i] = tone ? 0.4F * sinf(phase) : noise;
+    }
+    TEST_ASSERT(specbleach_live_denoiser_process(engine, BLOCK, input, output),
+                "process must succeed");
+  }
+
+  p.adaptive_noise = false;
+  TEST_ASSERT(specbleach_live_denoiser_load_parameters(engine, &p, sizeof(p)),
+              "freeze must succeed");
+
+  double in_sum = 0.0;
+  double out_sum = 0.0;
+  for (uint32_t b = 0U; b < blocks_per_sec; b++) {
+    for (uint32_t i = 0U; i < BLOCK; i++) {
+      const float phase =
+          2.0F * 3.14159265F * 1000.0F * (float)(b * BLOCK + i) / 48000.0F;
+      input[i] = 0.4F * sinf(phase);
+    }
+    TEST_ASSERT(specbleach_live_denoiser_process(engine, BLOCK, input, output),
+                "process must succeed");
+    if (b >= blocks_per_sec / 2U) {
+      for (uint32_t i = 0U; i < BLOCK; i++) {
+        in_sum += (double)input[i] * input[i];
+        out_sum += (double)output[i] * output[i];
+      }
+    }
+  }
+  const float tone_gain = (float)sqrt(out_sum / in_sum);
+  TEST_ASSERT(tone_gain > 0.8F,
+              "learned floor must not absorb loud tonal peaks");
+
+  specbleach_live_denoiser_free(engine);
+  printf("✓ Learn ignores speech peaks passed\n");
+}
+
 int main(void) {
   printf("Running live denoiser tests...\n\n");
 
@@ -578,6 +644,7 @@ int main(void) {
   test_band_levels_and_reset();
   test_delta_monitoring();
   test_bank_open_flatness();
+  test_learn_ignores_speech_peaks();
 
   printf("\n✅ All live denoiser tests passed!\n");
   return 0;

@@ -541,6 +541,13 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
   (0.5F) /* symmetric floor tracker: asym up/down coefficients bias the        \
             converged floor below its mean (median-of-regimes balance on a     \
             skewed power distribution), forcing the Threshold up */
+/* Speech-robust adaptive floor estimation: the mean noise power only
+ * averages samples within this power ratio of the current floor, so
+ * Learn during speech converges on room tone instead of speech peaks. */
+#define LIVE_NOISE_VAD_RATIO (4.0F)
+/* Free-running floor convergence after Learn reset (initial noise-only
+ * lead-in or first speech run); VAD gating starts after this. */
+#define LIVE_NOISE_BOOT_SEC (0.500F)
 #define LIVE_GATE_ATTACK_DEFAULT_SEC (0.005F)  // gate opening speed (de-click)
 #define LIVE_GATE_ATTACK_MIN_SEC (0.0001F)     // fastest gate attack
 #define LIVE_GATE_ATTACK_MAX_SEC (0.500F)      // slowest gate attack

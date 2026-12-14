@@ -131,6 +131,9 @@ struct specbleach_live_denoiser { // NOLINT(readability-identifier-naming)
   float env_release;
   float noise_up;
   float noise_down;
+  float noise_vad_ratio;
+  uint32_t noise_boot_samples;
+  uint32_t adaptive_age;
   float gate_attack;
   float gate_release;
   float snr_attack;
@@ -455,6 +458,9 @@ static void live_derive_control_coeffs(specbleach_live_denoiser* self) {
   self->noise_up =
       live_time_to_coeff(LIVE_NOISE_TRACK_SEC * speed, sample_rate);
   self->noise_down = self->noise_up;
+  self->noise_vad_ratio = LIVE_NOISE_VAD_RATIO;
+  self->noise_boot_samples =
+      (uint32_t)(LIVE_NOISE_BOOT_SEC * sample_rate);
   self->gate_attack =
       live_time_to_coeff(self->parameters.attack_time, sample_rate);
   self->gate_release_sec = self->parameters.release_time;
@@ -577,6 +583,7 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
   const float env_release = instance->env_release;
   const float noise_up = instance->noise_up;
   const float noise_down = instance->noise_down;
+  const float vad_ratio = instance->noise_vad_ratio;
   const float gate_attack = instance->gate_attack;
   const float gate_release = instance->gate_release;
   const float snr_attack = instance->snr_attack;
@@ -601,6 +608,7 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
   if (atomic_exchange_explicit(&instance->reset_floor, false,
                                memory_order_acq_rel)) {
     memset(instance->noise, 0, sizeof(instance->noise));
+    instance->adaptive_age = 0U;
     memset(instance->slow, 0, sizeof(instance->slow));
   }
 
@@ -609,8 +617,16 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
   const bool delta_monitoring =
       atomic_load_explicit(&instance->delta_monitoring, memory_order_acquire);
 
+  uint32_t adaptive_age = instance->adaptive_age;
   for (uint32_t n = 0U; n < number_of_samples; n++) {
     const float x = input[n];
+    /* Free-running convergence window after a Learn reset, before the
+     * VAD gate starts rejecting speech peaks. */
+    const bool adaptive_boot =
+        adaptive && adaptive_age <= instance->noise_boot_samples;
+    if (adaptive && adaptive_age <= instance->noise_boot_samples) {
+      adaptive_age++;
+    }
     float v_env = 0.0F;
     float v_noise = 0.0F;
     bool voice = false;
@@ -653,7 +669,9 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
       const float power = env * env;
       if (adaptive) {
         float floor = instance->noise[k];
-        floor += (power > floor ? noise_up : noise_down) * (power - floor);
+        if (adaptive_boot || power <= floor * vad_ratio) {
+          floor += (power > floor ? noise_up : noise_down) * (power - floor);
+        }
         instance->noise[k] = floor;
       }
 
@@ -856,6 +874,7 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
      * pauses stay a known tradeoff. */
   }
 
+  instance->adaptive_age = adaptive_age;
   sb_simd_restore_state(simd_state);
   return true;
 }
