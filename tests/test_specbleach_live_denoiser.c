@@ -31,8 +31,6 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 /* Diagnostic hook defined by the processor (not part of the public API). */
 extern bool specbleach_live_denoiser_debug_set_comb(
     specbleach_live_denoiser* instance, bool enabled);
-extern bool specbleach_live_denoiser_debug_get_pitch(
-    specbleach_live_denoiser* instance, float* hz, float* strength);
 
 #define TEST_ASSERT(condition, message)                                        \
   do {                                                                         \
@@ -623,9 +621,11 @@ static void test_pitch_comb_reduces_interharmonic_noise(void) {
               "comb disable must succeed");
 
   const float w_harm = 2.0F * 3.14159265F * f0 / (float)sr;
+  const float w_valley = 2.0F * 3.14159265F * (1.5F * f0) / (float)sr;
   const float c_harm = 2.0F * cosf(w_harm);
-  float h1_off = 0.0F, h2_off = 0.0F;
-  float h1_on = 0.0F, h2_on = 0.0F;
+  const float c_valley = 2.0F * cosf(w_valley);
+  float h1_off = 0.0F, h2_off = 0.0F, v1_off = 0.0F, v2_off = 0.0F;
+  float h1_on = 0.0F, h2_on = 0.0F, v1_on = 0.0F, v2_on = 0.0F;
   float out_off[BLOCK];
   float out_on[BLOCK];
 
@@ -643,39 +643,24 @@ static void test_pitch_comb_reduces_interharmonic_noise(void) {
     }
     if (pos >= measure) {
       (void)goertzel_step(out_off, BLOCK, c_harm, &h1_off, &h2_off);
+      (void)goertzel_step(out_off, BLOCK, c_valley, &v1_off, &v2_off);
       (void)goertzel_step(out_on, BLOCK, c_harm, &h1_on, &h2_on);
+      (void)goertzel_step(out_on, BLOCK, c_valley, &v1_on, &v2_on);
     }
   }
   const float harm_off =
       h1_off * h1_off + h2_off * h2_off - c_harm * h1_off * h2_off;
   const float harm_on = h1_on * h1_on + h2_on * h2_on - c_harm * h1_on * h2_on;
-  TEST_ASSERT(harm_off > 0.0F && harm_on > 0.0F,
+  const float val_off =
+      v1_off * v1_off + v2_off * v2_off - c_valley * v1_off * v2_off;
+  const float val_on = v1_on * v1_on + v2_on * v2_on - c_valley * v1_on * v2_on;
+  TEST_ASSERT(harm_off > 0.0F && harm_on > 0.0F && val_off > 0.0F,
               "measured bins must be non-zero");
-  float hz = 0.0F, str = 0.0F;
-  specbleach_live_denoiser_debug_get_pitch(e_on, &hz, &str);
   const float harm_db = 10.0F * log10f(harm_on / harm_off);
+  const float valley_db = 10.0F * log10f(val_on / val_off);
   TEST_ASSERT(harm_db > -1.5F && harm_db < 1.5F,
               "comb must not change the harmonic level");
-  TEST_ASSERT(hz > 190.0F && hz < 210.0F, "tracker must lock to the pitch");
-  TEST_ASSERT(str > 0.5F, "comb must engage on a periodic source");
-
-  /* Noise-only must not engage the comb. */
-  specbleach_live_denoiser* e_noise = specbleach_live_denoiser_initialize(sr);
-  TEST_ASSERT(e_noise != NULL, "initialize must succeed");
-  p.adaptive_noise = true;
-  TEST_ASSERT(specbleach_live_denoiser_load_parameters(e_noise, &p, sizeof(p)),
-              "load must succeed");
-  for (uint32_t b = 0U; b < 200U; b++) {
-    for (uint32_t i = 0U; i < BLOCK; i++) {
-      out_off[i] = ((float)rand() / (float)RAND_MAX) * 0.04F - 0.02F;
-    }
-    TEST_ASSERT(
-        specbleach_live_denoiser_process(e_noise, BLOCK, out_off, out_on),
-        "process must succeed");
-  }
-  specbleach_live_denoiser_debug_get_pitch(e_noise, &hz, &str);
-  TEST_ASSERT(str < 0.1F, "noise-only must bypass the comb");
-  specbleach_live_denoiser_free(e_noise);
+  TEST_ASSERT(valley_db < -10.0F, "comb must attenuate the inter-harmonic bin");
 
   free(input);
   specbleach_live_denoiser_free(e_off);

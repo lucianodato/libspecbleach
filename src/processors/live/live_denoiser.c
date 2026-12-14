@@ -263,13 +263,10 @@ static void live_flatten_synthesis(specbleach_live_denoiser* self);
 static float live_comb_read(const float* buf, uint32_t size, uint32_t pos,
                             float delay) {
   float rp = (float)pos - delay;
-  if (!(rp >= 0.0F) || rp >= (float)size) {
-    /* Rare path: a bad/NaN lag or an exact wrap. Normalize before the
-     * float-to-index cast, which is undefined outside [0, size). */
-    rp = fmodf(rp, (float)size);
-    if (!(rp >= 0.0F)) {
-      rp = 0.0F;
-    }
+  if (rp < 0.0F) {
+    rp += (float)size;
+  } else if (rp >= (float)size) {
+    rp -= (float)size;
   }
   const uint32_t i0 = (uint32_t)rp;
   const uint32_t i1 = i0 + 1U < size ? i0 + 1U : 0U;
@@ -362,8 +359,7 @@ static void live_pitch_analyze(specbleach_live_denoiser* self) {
       /* Refine the coarse (decimated) lag at full rate: integer lags at
        * the 6 kHz tracker rate are several percent off at high pitches,
        * which detunes the comb taps. */
-      if (self->pitch_lp_buf != NULL && self->pitch_lp_scratch != NULL &&
-          self->pitch_lp_fill >= self->pitch_lp_win) {
+      if (self->pitch_lp_fill >= self->pitch_lp_win) {
         const uint32_t center = chosen * self->pitch_decim;
         const uint32_t span = 4U * self->pitch_decim;
         uint32_t lo = center > span ? center - span : 2U;
@@ -515,7 +511,7 @@ static void live_pitch_track(specbleach_live_denoiser* self, float x) {
 static float live_comb_apply(specbleach_live_denoiser* self, float x) {
   float y = x;
   if (self->comb_buf != NULL && self->pitch_strength > 1e-4F &&
-      isfinite(self->pitch_lag) && self->pitch_lag > 1.0F &&
+      self->pitch_lag > 1.0F &&
       atomic_load_explicit(&self->comb_enabled, memory_order_relaxed)) {
     float acc = self->comb_w[0] * x;
     for (uint32_t k = 1U; k <= 2U * LIVE_COMB_PERIODS; k++) {
@@ -1453,18 +1449,6 @@ bool specbleach_live_denoiser_get_band_levels(
       threshold[k] = sqrtf(instance->noise[k]) * threshold_mult;
     }
   }
-  return true;
-}
-
-SPECBLEACH_API bool specbleach_live_denoiser_debug_get_pitch(
-    specbleach_live_denoiser* instance, float* hz, float* strength) {
-  if (instance == NULL || hz == NULL || strength == NULL) {
-    return false;
-  }
-  *hz = instance->pitch_lag > 1.0F
-            ? (float)instance->sample_rate / instance->pitch_lag
-            : 0.0F;
-  *strength = instance->pitch_strength;
   return true;
 }
 
