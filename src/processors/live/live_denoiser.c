@@ -598,12 +598,20 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
   /* Spectral-subtraction gain reference: the learned noise floor
    * offset by Threshold (raise = believe more of the band is noise =
    * cut harder) and Knee (same direction). At Threshold/Knee 0 the
-   * scale is 1.0, so a band sitting at the floor has nu = 1 and takes
-   * the Reduction floor; bands above it get a small continuous cut. */
+   * scale is 1.0. */
   const float span = 1.0F + (1.0F - knee_ratio) * (LIVE_GATE_OPEN_RATIO - 1.0F);
   const float spectral_scale =
-      1.0F / (LIVE_GATE_RLO_MULT * threshold_mult * threshold_mult * span);
+      1.0F / (threshold_mult * threshold_mult * span);
   const float reduction_db = -20.0F * log10f(g_min > 1.0e-6F ? g_min : 1.0e-6F);
+  float ss_k = LIVE_SS_K_BASE;
+  if (reduction_db > LIVE_SS_K_RAMP_START_DB) {
+    float t = (reduction_db - LIVE_SS_K_RAMP_START_DB) /
+              (LIVE_SS_K_RAMP_END_DB - LIVE_SS_K_RAMP_START_DB);
+    if (t > 1.0F) {
+      t = 1.0F;
+    }
+    ss_k += (LIVE_SS_K_MAX - LIVE_SS_K_BASE) * t * t * t;
+  }
   /* Learn: drop the floor so it re-converges on the current input. */
   if (atomic_exchange_explicit(&instance->reset_floor, false,
                                memory_order_acq_rel)) {
@@ -729,22 +737,25 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
       lsnr += (inst_r > lsnr ? snr_attack : snr_release) * (inst_r - lsnr);
       instance->r[k] = lsnr;
 
-      /* RX-measured soft expander: the cut decays as a power law with
-       * the band's dB SNR above the learned floor,
-       *   cut_dB = Reduction_dB * 10^(-d_dB / LIVE_CUT_DECAY_DB).
-       * Continuous through the floor (d <= 0 sits on the Reduction
-       * floor); mixed sound+noise bands get a deep but smooth cut
-       * instead of a binary pass/stop, so the noise floor under the
-       * voice is reduced even while the voice is present. */
+      /* Continuous spectral-subtraction gain: mixed voice+noise bands
+       * keep a slight reduction instead of snapping open/closed, so
+       * noise is removed under speech too and the removed signal
+       * (delta) stays noise-like rather than leaking clipped voice.
+       * Noise-only bands clamp to the Reduction floor g_min. */
       const float nu = lsnr * spectral_scale;
+      const float g_floor2 = g_min * g_min;
       float target;
-      if (nu <= 1.0F) {
+      if (nu <= 0.0F) {
         target = g_min;
       } else {
-        const float d_db = 10.0F * log10f(nu);
-        const float cut_db =
-            reduction_db * powf(10.0F, -d_db / LIVE_CUT_DECAY_DB);
-        target = powf(10.0F, -cut_db / 20.0F);
+        const float g2 = 1.0F - ss_k / nu;
+        if (g2 <= g_floor2) {
+          target = g_min;
+        } else if (g2 >= 1.0F) {
+          target = 1.0F;
+        } else {
+          target = sqrtf(g2);
+        }
       }
       if (target < g_min) {
         target = g_min;
