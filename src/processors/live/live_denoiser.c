@@ -595,6 +595,8 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
    * the Reduction floor; bands above it get a small continuous cut. */
   const float span = 1.0F + (1.0F - knee_ratio) * (LIVE_GATE_OPEN_RATIO - 1.0F);
   const float spectral_scale = 1.0F / (threshold_mult * threshold_mult * span);
+  const float reduction_db =
+      -20.0F * log10f(g_min > 1.0e-6F ? g_min : 1.0e-6F);
   /* Learn: drop the floor so it re-converges on the current input. */
   if (atomic_exchange_explicit(&instance->reset_floor, false,
                                memory_order_acq_rel)) {
@@ -709,26 +711,22 @@ bool specbleach_live_denoiser_process(specbleach_live_denoiser* instance,
       lsnr += (inst_r > lsnr ? snr_attack : snr_release) * (inst_r - lsnr);
       instance->r[k] = lsnr;
 
-      /* Spectral-subtraction gain (Berouti/Wiener with alpha = 1):
-       * continuous in nu, the smoothed band SNR against the learned
-       * floor. Mixed bands get a small continuous reduction instead of
-       * snapping between the floor and unity, which is what makes an
-       * STFT-style subtractor sound smooth rather than like a gate;
-       * noise-only bands (nu <= 1) sit on the Reduction floor. */
+      /* RX-measured soft expander: the cut decays as a power law with
+       * the band's dB SNR above the learned floor,
+       *   cut_dB = Reduction_dB * 10^(-d_dB / LIVE_CUT_DECAY_DB).
+       * Continuous through the floor (d <= 0 sits on the Reduction
+       * floor); mixed sound+noise bands get a deep but smooth cut
+       * instead of a binary pass/stop, so the noise floor under the
+       * voice is reduced even while the voice is present. */
       const float nu = lsnr * spectral_scale;
-      const float g_floor2 = g_min * g_min;
       float target;
-      if (nu <= LIVE_SS_ALPHA) {
+      if (nu <= 1.0F) {
         target = g_min;
       } else {
-        const float g2 = 1.0F - LIVE_SS_ALPHA / nu;
-        if (g2 <= g_floor2) {
-          target = g_min;
-        } else if (g2 >= 1.0F) {
-          target = 1.0F;
-        } else {
-          target = sqrtf(g2);
-        }
+        const float d_db = 10.0F * log10f(nu);
+        const float cut_db =
+            reduction_db * powf(10.0F, -d_db / LIVE_CUT_DECAY_DB);
+        target = powf(10.0F, -cut_db / 20.0F);
       }
       if (target < g_min) {
         target = g_min;

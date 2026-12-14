@@ -667,11 +667,15 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  * (corpus body 0.99 -> 2.23, clean -1.01 -> -3.70). */
 #define LIVE_GAIN_TAIL_EXP (0.6F)
 #define LIVE_HF_TAIL_TRACK (0.0375F)
-/* Power-subtraction over-subtraction (Berouti-style): the band gain is
- * sqrt(max(1 - alpha / nu, g_min^2)) with nu = smoothed SNR against
- * the learned floor. alpha = 1 is the plain power-subtraction/Wiener
- * target: a continuous small cut in mixed bands instead of a gate. */
-#define LIVE_SS_ALPHA (2.0F)
+/* Soft-expander cut decay, fitted to RX 10 Voice De-noise's measured
+ * tone sweep: cut_dB = Reduction_dB * 10^(-d_dB / LIVE_CUT_DECAY_DB),
+ * where d_dB is the band's dB SNR above the learned floor. RX cuts
+ * -10.7 dB at +3 dB above the profile, -7.6 at +8, -5.3 at +13,
+ * -3.6 at +18, -2.5 at +23, -1.7 at +28, -1.1 at +33, -0.8 at +38
+ * (knob 12 dB); 32.4 matches that curve to 0.5 dB. This keeps the
+ * reduction deep in mixed sound+noise bands, not just noise-only
+ * pauses. */
+#define LIVE_CUT_DECAY_DB (32.4F)
 /* Voice-gated HF residual follower: black-box A/B shows RX holding
  * HF cut through speech (uniform ~-9 dB/frame Italian body) while
  * leaving stationary hiss open (probe ~0 dB) - impossible for any
